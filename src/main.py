@@ -1,27 +1,72 @@
-from magnetron import Tensor, DType, nn, optim, no_grad
+import re
+import time
+import os
+from pathlib import Path
+from magnetron import Tensor, DType, nn, optim, no_grad, context, sync
 
 import matplotlib
 matplotlib.use("QtAgg")
 from matplotlib import pyplot as plt
 
-batch_size = 32
-block_size = 8
-epochs = 5000
-eval_iter = 100
-lr = 1e-3
+os.environ['MAG_LOG_LEVEL'] = 'debug'
 
-with open('/home/mario/Desktop/magnetron-sdr-radio-transcriber/transcription/2026-12-05.txt', 'r', encoding='utf-8') as f:
-    text = f.read()
+if context.is_device_available('cuda:0'):
+    context.set_default_device('cuda:0')
+context.set_default_dtype(DType.bf16)
+
+batch_size = 32
+seq_len = 256
+epochs = 5000
+eval_interval = 500  # eval N steps
+eval_batches = 50  # batch avg per split for loss estimate
+n_emb = 384
+n_layers = 6
+n_heads = 6
+lr = 3e-4
+dropout_p = 0.2
+
+TRANSCRIPT_DIR = Path('/home/mario/Desktop/magnetron-sdr-radio-transcriber/transcription')
+# Whisper hallucinations on music or silence
+_HALLUCINATIONS = re.compile(
+    r"(you|so|oh,?|bye\.?|thank you\.?|i'm sorry\.?|yeah\.?|okay\.?|amen\.?|music|musik"
+    r"|we'll be right back\.?|untertitel(ung)? .*(zdf|amara).*)",
+    re.IGNORECASE,
+)
+_INLINE_LOOP = re.compile(r'(\b.{2,60}?)(?:[\s,.!?]+\1){3,}', re.IGNORECASE) # repetition killer for Whsiper, 4 times same stuff gets reduced
+
+def clean_transcript(raw: str) -> str:
+    out: list[str] = []
+    for line in raw.splitlines():
+        line = ' '.join(line.split())
+        line = _INLINE_LOOP.sub(r'\1', line)
+        if not any(c.isalpha() for c in line) or _HALLUCINATIONS.fullmatch(line):
+            continue
+        if out and line == out[-1]:
+            continue
+        out.append(line)
+    return '\n'.join(out) + '\n'
+
+def load_dataset(dir: Path) -> str:
+    files = sorted(dir.glob('*.txt'))
+    raw = ''.join(f.read_text(encoding='utf-8', errors='replace') for f in files)
+    text = clean_transcript(raw)
+    print(f'Loaded {len(files)} transcript files: {len(raw):,} -> {len(text):,} chars after cleaning')
+    return text
+
+text = load_dataset(TRANSCRIPT_DIR)
 
 chars = sorted(list(set(text)))
 vocab_size = len(chars)
+print(f'Vocab Size: {vocab_size}')
 
 stoi = {c:i for i,c in enumerate(chars)}
 itos = {i:c for i,c in enumerate(chars)}
 encode = lambda s: [stoi[c] for c in s]
 decode = lambda l: ''.join([itos[i] for i in l])
 
-data = Tensor(encode(text), dtype=DType.i64)
+device = context.get_default_device()
+
+data = Tensor(encode(text), dtype=DType.i64).transfer('cpu')
 n = int(data.numel*0.9)
 train_data = data[:n]
 val_data = data[n:]
@@ -29,19 +74,71 @@ val_data = data[n:]
 def batch(split: str) -> tuple[Tensor, Tensor]:
     assert split in ('train', 'val')
     dat = train_data if split == 'train' else val_data
-    ix = Tensor.uniform((batch_size,), low=0, high=len(dat)-block_size, dtype=DType.i64)
-    x = Tensor.stack([dat[i:i+block_size] for i in ix])
-    y = Tensor.stack([dat[i+1:i+block_size+1] for i in ix])
-    return x,y
+    ix = Tensor.uniform((batch_size,), low=0, high=len(dat) - seq_len, dtype=DType.i64, device='cpu').tolist()
+    x = Tensor.stack([dat[i:i + seq_len] for i in ix])
+    y = Tensor.stack([dat[i+1:i + seq_len + 1] for i in ix])
+    return x.transfer(device), y.transfer(device)
+
+class MHA(nn.Module):
+    def __init__(self, num_heads: int, head_size: int) -> None:
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_size = head_size
+        self.qkv = nn.Linear(n_emb, 3*num_heads*head_size, bias=False)
+        self.register_buffer('tril', Tensor.ones(seq_len, seq_len).tril())
+        self.proj = nn.Linear(num_heads*head_size, n_emb)
+        self.dropout = nn.Dropout(dropout_p)
+
+    def forward(self, x: Tensor) -> Tensor:
+        B, T, C = x.shape
+        H, hs = self.num_heads, self.head_size
+        q, k, v = self.qkv(x).split(H*hs, dim=-1)
+        q = q.view(B, T, H, hs).transpose(1, 2)
+        k = k.view(B, T, H, hs).transpose(1, 2)
+        v = v.view(B, T, H, hs).transpose(1, 2)
+        w = q @ k.transpose(-2, -1) * hs ** -0.5
+        w = w.masked_fill(self.tril[:T, :T] == 0, float('-inf')).softmax(dim=-1)
+        o = (w @ v).transpose(1, 2).reshape(B, T, H*hs)
+        return self.dropout(self.proj(o))
 
 class LM(nn.Module):
+    class _Block(nn.Module):
+        def __init__(self, n_heads: int) -> None:
+            super().__init__()
+            head_size = n_emb // n_heads
+            self.attn = MHA(n_heads, head_size)
+            self.ffn = nn.Sequential(
+                nn.Linear(n_emb, 4*n_emb),
+                nn.ReLU(),
+                nn.Linear(4*n_emb, n_emb),
+                nn.LayerNorm(n_emb),
+                nn.Dropout(dropout_p)
+            )
+            self.ln1 = nn.LayerNorm(n_emb)
+            self.ln2 = nn.LayerNorm(n_emb)
+
+        def forward(self, x: Tensor) -> Tensor:
+            x = x + self.attn(self.ln1(x))
+            x = x + self.ffn(self.ln2(x))
+            return x
+
     def __init__(self) -> None:
         super().__init__()
-        self.tok_emb = nn.Embedding(vocab_size, vocab_size)
+        self.tok_emb = nn.Embedding(vocab_size, n_emb)
+        self.pos_emb = nn.Embedding(seq_len, n_emb)
+        self.blocks = nn.Sequential([self._Block(n_heads) for _ in range(n_layers)])
+        self.ln = nn.LayerNorm(n_emb)
+        self.lm_head = nn.Linear(n_emb, vocab_size)
 
 
     def forward(self, idx: Tensor, targets: Tensor|None=None) -> tuple[Tensor, Tensor|None]:
-        logits = self.tok_emb(idx)
+        B,T = idx.shape
+        tok_emb = self.tok_emb(idx)
+        pos_emb = self.pos_emb(Tensor.arange(T))
+        x = tok_emb+pos_emb
+        x = self.blocks(x)
+        x = self.ln(x)
+        logits = self.lm_head(x)
         if targets is None:
             loss = None
         else:
@@ -53,7 +150,7 @@ class LM(nn.Module):
 
     def gen(self, idx: Tensor, max_toks: int) -> Tensor:
         for _ in range(max_toks):
-            logits, loss = self(idx)
+            logits, loss = self(idx[:, -seq_len:])
             logits = logits[:, -1, :]
             probs = logits.softmax(dim=-1)
             idx_next = probs.multinomial(num_samples=1)
@@ -61,6 +158,7 @@ class LM(nn.Module):
         return idx
 
 model = LM()
+print(model)
 optim = optim.AdamW(model.parameters(), lr=lr)
 
 @no_grad()
@@ -68,38 +166,57 @@ def estimate_loss() -> dict[str, float]:
     out = {}
     model.eval()
     for split in ('train', 'val'):
-        losses = Tensor.zeros(eval_iter)
-        for k in range(eval_iter):
+        losses = []
+        for _ in range(eval_batches):
             x,y = batch(split)
-            logits, loss = model(x,y)
-            losses[k] = loss.item()
-        out[split] = losses.mean()
+            _, loss = model(x,y)
+            losses.append(loss)
+        out[split] = Tensor.stack(losses).mean().item()
     model.train()
     return out
 
 train_losses: list[float] = []
 val_losses: list[float] = []
 
+tokens_per_step = batch_size * seq_len
+train_time = 0.0
+t_start = time.perf_counter()
+
 for step in range(epochs):
-    if step % eval_iter == 0:
+    if step % eval_interval == 0:
+        sync()
+        t_eval = time.perf_counter()
         losses = estimate_loss()
-        tl = losses["train"].item()
-        tv = losses["val"].item()
-        print(f'Step {step}: train loss = {tl}, val loss = {tv}')
+        eval_s = time.perf_counter() - t_eval
+        tl = losses["train"]
+        tv = losses["val"]
+        msg = f'Step {step}: train loss = {tl:.4f}, val loss = {tv:.4f}, eval {eval_s:.1f}s'
+        if step > 0:
+            step_s = train_time / eval_interval
+            eta_s = (epochs-step) * step_s + (epochs-step) / eval_interval * eval_s
+            msg += f', {step_s*1e3:.0f} ms/step, {tokens_per_step/step_s:,.0f} tok/s, ETA {eta_s/60:.1f} min'
+        print(msg, flush=True)
         train_losses.append(tl)
         val_losses.append(tv)
+        train_time = 0.0
+    t_step = time.perf_counter()
     xb,yb = batch('train')
     logits, loss = model(xb,yb)
     optim.zero_grad()
     loss.backward()
     optim.step()
+    if (step+1) % eval_interval == 0:
+        sync()
+    train_time += time.perf_counter() - t_step
+
+print(f'Training done in {(time.perf_counter()-t_start)/60:.1f} min')
 
 ctx = Tensor.zeros(1,1, dtype=DType.i64)
 print(decode(model.gen(ctx, max_toks=100)[0].tolist()))
 
 fig, ax = plt.subplots(figsize=(8, 4), layout="constrained")
-ax.plot(range(0, len(train_losses) * eval_iter, eval_iter), train_losses, label="Train")
-ax.plot(range(0, len(train_losses) * eval_iter, eval_iter), val_losses, label="Validation")
+ax.plot(range(0, len(train_losses) * eval_interval, eval_interval), train_losses, label="Train")
+ax.plot(range(0, len(train_losses) * eval_interval, eval_interval), val_losses, label="Validation")
 ax.set(xlabel="Training step", ylabel="Cross-entropy loss")
 ax.grid(alpha=0.25)
 ax.legend(frameon=False)
