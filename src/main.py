@@ -29,8 +29,6 @@ final_sample_toks = 1000  # tokens streamed after training
 
 DATA_DIR = Path('/home/mario/Desktop/DilationEngine')
 
-_INLINE_LOOP = re.compile(r'(\b.{2,60}?)(?:[\s,.!?]+\1){3,}', re.IGNORECASE)
-
 def read_text_file(path: Path) -> str | None:
     try:
         raw = path.read_bytes()
@@ -43,7 +41,7 @@ def read_text_file(path: Path) -> str | None:
     except UnicodeDecodeError:
         return None
 
-def load_dataset(root: Path) -> str:
+def load_dataset_corpus(root: Path) -> str:
     parts: list[str] = []
     n_files = n_skipped = 0
     for dirpath, dirnames, filenames in os.walk(root):
@@ -59,7 +57,7 @@ def load_dataset(root: Path) -> str:
     print(f'Dataset loaded {n_files} txt files from dir: {root}: {len(text):,} chars')
     return text
 
-text = load_dataset(DATA_DIR)
+text = load_dataset_corpus(DATA_DIR)
 
 chars = sorted(list(set(text)))
 vocab_size = len(chars)
