@@ -25,35 +25,39 @@ n_heads = 6
 lr = 3e-4
 dropout_p = 0.2
 
-TRANSCRIPT_DIR = Path('/home/mario/Desktop/magnetron-sdr-radio-transcriber/transcription')
-# Whisper hallucinations on music or silence
-_HALLUCINATIONS = re.compile(
-    r"(you|so|oh,?|bye\.?|thank you\.?|i'm sorry\.?|yeah\.?|okay\.?|amen\.?|music|musik"
-    r"|we'll be right back\.?|untertitel(ung)? .*(zdf|amara).*)",
-    re.IGNORECASE,
-)
-_INLINE_LOOP = re.compile(r'(\b.{2,60}?)(?:[\s,.!?]+\1){3,}', re.IGNORECASE) # repetition killer for Whsiper, 4 times same stuff gets reduced
+DATA_DIR = Path('/home/mario/Desktop/magnetron-sdr-radio-transcriber/transcription')
 
-def clean_transcript(raw: str) -> str:
-    out: list[str] = []
-    for line in raw.splitlines():
-        line = ' '.join(line.split())
-        line = _INLINE_LOOP.sub(r'\1', line)
-        if not any(c.isalpha() for c in line) or _HALLUCINATIONS.fullmatch(line):
-            continue
-        if out and line == out[-1]:
-            continue
-        out.append(line)
-    return '\n'.join(out) + '\n'
+_INLINE_LOOP = re.compile(r'(\b.{2,60}?)(?:[\s,.!?]+\1){3,}', re.IGNORECASE)
 
-def load_dataset(dir: Path) -> str:
-    files = sorted(dir.glob('*.txt'))
-    raw = ''.join(f.read_text(encoding='utf-8', errors='replace') for f in files)
-    text = clean_transcript(raw)
-    print(f'Loaded {len(files)} transcript files: {len(raw):,} -> {len(text):,} chars after cleaning')
+def read_text_file(path: Path) -> str | None:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if b'\0' in raw[:8192]:
+        return None
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+
+def load_dataset(root: Path) -> str:
+    parts: list[str] = []
+    n_files = n_skipped = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith('.'))
+        for name in sorted(filenames):
+            content = read_text_file(Path(dirpath) / name)
+            if content is None:
+                n_skipped += 1
+                continue
+            parts.append(content if content.endswith('\n') else content + '\n')
+            n_files += 1
+    text = ''.join(parts)
+    print(f'Dataset loaded {n_files} txt files from dir: {root}: {len(text):,} chars')
     return text
 
-text = load_dataset(TRANSCRIPT_DIR)
+text = load_dataset(DATA_DIR)
 
 chars = sorted(list(set(text)))
 vocab_size = len(chars)
@@ -212,7 +216,7 @@ for step in range(epochs):
 print(f'Training done in {(time.perf_counter()-t_start)/60:.1f} min')
 
 ctx = Tensor.zeros(1,1, dtype=DType.i64)
-print(decode(model.gen(ctx, max_toks=100)[0].tolist()))
+print(decode(model.gen(ctx, max_toks=256)[0].tolist()))
 
 fig, ax = plt.subplots(figsize=(8, 4), layout="constrained")
 ax.plot(range(0, len(train_losses) * eval_interval, eval_interval), train_losses, label="Train")
