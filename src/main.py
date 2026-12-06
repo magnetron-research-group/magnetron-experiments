@@ -152,6 +152,7 @@ class LM(nn.Module):
             loss = nn.CrossEntropyLoss()(logits, targets.one_hot(vocab_size))
         return logits, loss
 
+    @no_grad()
     def gen(self, idx: Tensor, max_toks: int) -> Tensor:
         for _ in range(max_toks):
             logits, loss = self(idx[:, -seq_len:])
@@ -215,6 +216,7 @@ for step in range(epochs):
 
 print(f'Training done in {(time.perf_counter()-t_start)/60:.1f} min')
 
+model.eval()
 ctx = Tensor.zeros(1,1, dtype=DType.i64)
 print(decode(model.gen(ctx, max_toks=256)[0].tolist()))
 
