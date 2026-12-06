@@ -5,7 +5,7 @@ from pathlib import Path
 from magnetron import Tensor, DType, nn, optim, no_grad, context, sync
 
 import matplotlib
-matplotlib.use("QtAgg")
+matplotlib.use("Agg")  # headless: plot is saved to file, not shown
 from matplotlib import pyplot as plt
 
 os.environ['MAG_LOG_LEVEL'] = 'debug'
@@ -24,8 +24,10 @@ n_layers = 6
 n_heads = 6
 lr = 3e-4
 dropout_p = 0.2
+eval_sample_toks = 200  # tokens streamed at each eval
+final_sample_toks = 1000  # tokens streamed after training
 
-DATA_DIR = Path('/home/mario/Desktop/magnetron-sdr-radio-transcriber/transcription')
+DATA_DIR = Path('/home/mario/Desktop/DilationEngine')
 
 _INLINE_LOOP = re.compile(r'(\b.{2,60}?)(?:[\s,.!?]+\1){3,}', re.IGNORECASE)
 
@@ -149,17 +151,21 @@ class LM(nn.Module):
             B,T,C = logits.shape
             logits = logits.view(B*T, C)
             targets = targets.view(B*T)
-            loss = nn.CrossEntropyLoss()(logits, targets.one_hot(vocab_size))
+            loss = nn.CrossEntropyLoss()(logits, targets)
         return logits, loss
 
     @no_grad()
-    def gen(self, idx: Tensor, max_toks: int) -> Tensor:
+    def gen(self, idx: Tensor, max_toks: int, stream: bool = False) -> Tensor:
         for _ in range(max_toks):
             logits, loss = self(idx[:, -seq_len:])
             logits = logits[:, -1, :]
             probs = logits.softmax(dim=-1)
             idx_next = probs.multinomial(num_samples=1)
             idx = Tensor.cat([idx, idx_next], dim=1)
+            if stream:
+                print(itos[idx_next.tolist()[0][0]], end='', flush=True)
+        if stream:
+            print(flush=True)
         return idx
 
 model = LM()
@@ -179,6 +185,12 @@ def estimate_loss() -> dict[str, float]:
         out[split] = Tensor.stack(losses).mean().item()
     model.train()
     return out
+
+def sample(max_toks: int) -> None:
+    model.eval()
+    ctx = Tensor.full((1, 1), fill_value=stoi.get('\n', 0), dtype=DType.i64)
+    model.gen(ctx, max_toks=max_toks, stream=True)
+    model.train()
 
 train_losses: list[float] = []
 val_losses: list[float] = []
@@ -201,6 +213,10 @@ for step in range(epochs):
             eta_s = (epochs-step) * step_s + (epochs-step) / eval_interval * eval_s
             msg += f', {step_s*1e3:.0f} ms/step, {tokens_per_step/step_s:,.0f} tok/s, ETA {eta_s/60:.1f} min'
         print(msg, flush=True)
+        if step > 0:
+            print('-'*20 + ' sample ' + '-' * 20)
+            sample(eval_sample_toks)
+            print('-'*48, flush=True)
         train_losses.append(tl)
         val_losses.append(tv)
         train_time = 0.0
@@ -216,9 +232,7 @@ for step in range(epochs):
 
 print(f'Training done in {(time.perf_counter()-t_start)/60:.1f} min')
 
-model.eval()
-ctx = Tensor.zeros(1,1, dtype=DType.i64)
-print(decode(model.gen(ctx, max_toks=256)[0].tolist()))
+sample(final_sample_toks)
 
 fig, ax = plt.subplots(figsize=(8, 4), layout="constrained")
 ax.plot(range(0, len(train_losses) * eval_interval, eval_interval), train_losses, label="Train")
@@ -226,4 +240,5 @@ ax.plot(range(0, len(train_losses) * eval_interval, eval_interval), val_losses, 
 ax.set(xlabel="Training step", ylabel="Cross-entropy loss")
 ax.grid(alpha=0.25)
 ax.legend(frameon=False)
-plt.show()
+fig.savefig('loss.png', dpi=150)
+print('Saved loss plot to loss.png')
